@@ -1,0 +1,377 @@
+//! Open-core seam: the `RelayEdition` trait separates today's Community
+//! behavior (free-standing, config-driven) from a future Pro edition (e.g. a
+//! hosted service with per-tenant auth, quotas, and usage billing) behind one
+//! set of hooks the core `run`/`handle_connection` accept loop calls through.
+//!
+//! `CommunityEdition` (below) reimplements today's behavior — static config,
+//! no external calls — against this trait. The core `run`/`handle_connection`
+//! accept loop is driven entirely through a `RelayEdition` (the binary's
+//! `main.rs` wires `CommunityEdition` into it), so a hosted/Pro edition can
+//! be substituted without touching core relay logic.
+
+use crate::ratelimit::Limiter;
+use crate::{
+    parse_connect, parse_connect_with_token, token_matches, RelayConfig, RATE_LIMIT_WINDOW,
+};
+use std::net::IpAddr;
+
+/// Everything known about an incoming connection at WebSocket-handshake time,
+/// before any CONNECT frame has been read.
+pub struct HandshakeCtx {
+    /// The raw TCP peer address's IP (may be a trusted proxy, not the real
+    /// client — see `client_ip`).
+    pub peer_ip: IpAddr,
+    /// The WebSocket `Origin` header, if present.
+    pub origin: Option<String>,
+    /// The IP to use for rate limiting / auth decisions: `peer_ip`, unless a
+    /// trusted reverse proxy's `X-Forwarded-For` was resolved instead.
+    pub client_ip: IpAddr,
+}
+
+/// The raw text of the first (`CONNECT`) WebSocket frame, unparsed.
+///
+/// Parsing is deliberately deferred to `RelayEdition::authenticate`: whether a
+/// malformed frame closes with 4401 (unauthorized) or 4403 (forbidden)
+/// depends on whether a token is configured, which is edition/config
+/// knowledge, not core plumbing.
+pub struct ConnectRequest {
+    pub raw: String,
+}
+
+/// An authenticated caller identity. Community has one implicit principal;
+/// Pro may have many (one per tenant/token).
+#[derive(Clone, Debug)]
+pub struct Principal {
+    pub id: String,
+}
+
+/// Result of successfully authenticating a `CONNECT` frame: who, plus the
+/// destination they asked for (still subject to `authorize_dest`).
+#[derive(Debug)]
+pub struct Authed {
+    pub principal: Principal,
+    pub host: String,
+    pub port: u16,
+}
+
+/// A destination approved for dialing, after policy has been applied.
+#[derive(Debug)]
+pub struct Dest {
+    pub host: String,
+    pub port: u16,
+}
+
+/// A denial, carrying the WebSocket close code and reason to send the client.
+#[derive(Debug)]
+pub struct Reject {
+    pub close_code: u16,
+    pub reason: String,
+}
+
+/// Which point in a connection's lifecycle a `UsageEvent` reports.
+pub enum UsagePhase {
+    /// The connection was just admitted and authenticated.
+    Open,
+    /// A periodic progress report while the connection is pumping data.
+    Tick,
+    /// The connection has ended; the event carries final totals.
+    Close,
+}
+
+/// A usage/metering data point for a connection, reported at `phase`.
+pub struct UsageEvent {
+    pub phase: UsagePhase,
+    /// The rate-limit/auth client IP derived at handshake time (peer or XFF).
+    pub client_ip: IpAddr,
+    /// The `host:port` the connection was authorized to dial.
+    pub dest: String,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub duration_ms: u64,
+}
+
+/// RAII admission slot returned by `admit`. Dropping it releases whatever
+/// resource reservation the edition made (e.g. a concurrency-cap slot).
+/// Community's is a no-op unit; Pro may hold a real reservation/handle.
+pub struct AdmitGuard(pub Option<Box<dyn std::any::Any + Send>>);
+
+// Manual `Debug`: the inner `Box<dyn Any + Send>` has no `Debug` impl to
+// derive from, so this only reports whether a reservation is held.
+impl std::fmt::Debug for AdmitGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AdmitGuard")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+/// The seam between the core accept loop and edition-specific policy.
+///
+/// Community implements this as today's behavior (static config, no
+/// external calls). Pro may implement it as a hosted service (per-tenant
+/// auth, dynamic quotas, usage billing) without the core loop changing.
+#[async_trait::async_trait]
+pub trait RelayEdition: Send + Sync {
+    /// Human-readable edition name, for logging/diagnostics.
+    fn edition_name(&self) -> &'static str;
+
+    /// Global concurrent-connection cap. The core resource guard reads this
+    /// (and only this) to enforce the total-connections limit.
+    fn max_total_conns(&self) -> usize;
+
+    /// Allowed WebSocket `Origin` header values for the handshake gate.
+    /// Empty means any origin is allowed (today's dev-friendly default).
+    fn origins(&self) -> &[String];
+
+    /// When true, trust the leftmost `X-Forwarded-For` entry set by a trusted
+    /// reverse proxy as the real client IP; falls back to the TCP peer address
+    /// otherwise. Only enable when the relay is network-isolated behind that
+    /// proxy — otherwise XFF is spoofable.
+    fn trust_proxy(&self) -> bool;
+
+    /// Reserve capacity for a new connection before the WebSocket handshake
+    /// completes. Returning `Err` aborts the connection immediately (no WS
+    /// close frame yet, since the handshake hasn't happened).
+    async fn admit(&self, hs: &HandshakeCtx) -> Result<AdmitGuard, Reject>;
+
+    /// Parse and authenticate the first (`CONNECT`) frame. Owns the
+    /// config-aware choice of close code on malformed/invalid input (4401 vs
+    /// 4403), since that depends on whether a token is configured.
+    async fn authenticate(&self, hs: &HandshakeCtx, req: &ConnectRequest)
+        -> Result<Authed, Reject>;
+
+    /// Apply destination policy (e.g. an allowlist) to the parsed
+    /// `host`/`port` from `authenticate`, producing the `Dest` to dial.
+    async fn authorize_dest(
+        &self,
+        principal: &Principal,
+        host: &str,
+        port: u16,
+    ) -> Result<Dest, Reject>;
+
+    /// Report a usage/metering data point for `principal`'s connection.
+    /// Community may no-op or log; Pro may forward to a billing pipeline.
+    fn record_usage(&self, principal: &Principal, ev: UsageEvent);
+}
+
+/// The OSS default edition: today's free-standing, config-driven relay
+/// behavior (Origin allowlist, per-IP rate limit, in-band token, destination
+/// allowlist, single close-log), reimplemented against `RelayEdition`.
+///
+/// Every hook here reproduces an existing gate byte-for-byte (same close
+/// codes, same reasons) — this is a behavior-preserving refactor, not a
+/// change to Community's semantics.
+pub struct CommunityEdition {
+    config: RelayConfig,
+    limiter: Limiter,
+}
+
+impl CommunityEdition {
+    pub fn new(config: RelayConfig) -> Self {
+        let limiter = Limiter::new(config.max_conns_per_ip, RATE_LIMIT_WINDOW);
+        Self { config, limiter }
+    }
+}
+
+#[async_trait::async_trait]
+impl RelayEdition for CommunityEdition {
+    fn edition_name(&self) -> &'static str {
+        "community"
+    }
+
+    fn max_total_conns(&self) -> usize {
+        self.config.max_total_conns
+    }
+
+    fn origins(&self) -> &[String] {
+        &self.config.origins
+    }
+
+    fn trust_proxy(&self) -> bool {
+        self.config.trust_proxy
+    }
+
+    /// The per-IP `Limiter` is a one-shot rate check; Community's admission
+    /// guard is a no-op (no concurrency-cap reservation here — the global
+    /// `max_total_conns` guard is core, not edition, logic).
+    async fn admit(&self, hs: &HandshakeCtx) -> Result<AdmitGuard, Reject> {
+        if self.limiter.check(hs.client_ip) {
+            Ok(AdmitGuard(None))
+        } else {
+            // Operator diagnostic — mirrors the core `max_total_conns` warn so
+            // both admission limits log symmetrically (pre-seam this lived
+            // inline in `handle_connection`).
+            tracing::warn!(client_ip = %hs.client_ip, "per-IP rate limit exceeded");
+            Err(Reject {
+                close_code: 4429,
+                reason: "rate limit exceeded".into(),
+            })
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        _hs: &HandshakeCtx,
+        req: &ConnectRequest,
+    ) -> Result<Authed, Reject> {
+        if let Some(expected) = &self.config.token {
+            match parse_connect_with_token(&req.raw) {
+                Some((tok, host, port)) if token_matches(&tok, expected) => Ok(Authed {
+                    principal: Principal {
+                        id: "anonymous".into(),
+                    },
+                    host,
+                    port,
+                }),
+                _ => Err(Reject {
+                    close_code: 4401,
+                    reason: "unauthorized".into(),
+                }),
+            }
+        } else {
+            match parse_connect(&req.raw) {
+                Some((host, port)) => Ok(Authed {
+                    principal: Principal {
+                        id: "anonymous".into(),
+                    },
+                    host,
+                    port,
+                }),
+                None => Err(Reject {
+                    close_code: 4403,
+                    reason: "bad CONNECT syntax".into(),
+                }),
+            }
+        }
+    }
+
+    async fn authorize_dest(
+        &self,
+        _principal: &Principal,
+        host: &str,
+        port: u16,
+    ) -> Result<Dest, Reject> {
+        if self.config.allow.contains(&(host.to_string(), port)) {
+            Ok(Dest {
+                host: host.into(),
+                port,
+            })
+        } else {
+            Err(Reject {
+                close_code: 4403,
+                reason: format!("{host}:{port} not in allowlist"),
+            })
+        }
+    }
+
+    /// Preserve today's single close-log; Open/Tick are no-ops.
+    fn record_usage(&self, _principal: &Principal, ev: UsageEvent) {
+        if let UsagePhase::Close = ev.phase {
+            tracing::info!(
+                client_ip = %ev.client_ip,
+                dest = %ev.dest,
+                bytes_up = ev.bytes_up,
+                bytes_down = ev.bytes_down,
+                duration_ms = ev.duration_ms,
+                "connection closed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(token: Option<&str>, allow: &[(&str, u16)]) -> RelayConfig {
+        RelayConfig {
+            allow: allow.iter().map(|(h, p)| (h.to_string(), *p)).collect(),
+            origins: vec![],
+            token: token.map(str::to_string),
+            max_conns_per_ip: 100,
+            max_total_conns: 100,
+            trust_proxy: false,
+        }
+    }
+
+    fn hs() -> HandshakeCtx {
+        let ip = "127.0.0.1".parse().unwrap();
+        HandshakeCtx {
+            peer_ip: ip,
+            origin: None,
+            client_ip: ip,
+        }
+    }
+
+    #[tokio::test]
+    async fn community_authenticate_no_token_ok() {
+        let e = CommunityEdition::new(cfg(None, &[("imap.x", 993)]));
+        let a = e
+            .authenticate(
+                &hs(),
+                &ConnectRequest {
+                    raw: "CONNECT imap.x 993".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!((a.host.as_str(), a.port), ("imap.x", 993));
+        assert_eq!(a.principal.id, "anonymous");
+    }
+
+    #[tokio::test]
+    async fn community_authenticate_bad_syntax_4403() {
+        let e = CommunityEdition::new(cfg(None, &[]));
+        let r = e
+            .authenticate(
+                &hs(),
+                &ConnectRequest {
+                    raw: "GARBAGE".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(r.close_code, 4403);
+    }
+
+    #[tokio::test]
+    async fn community_authenticate_wrong_token_4401() {
+        let e = CommunityEdition::new(cfg(Some("secret"), &[("imap.x", 993)]));
+        let r = e
+            .authenticate(
+                &hs(),
+                &ConnectRequest {
+                    raw: "CONNECT nope imap.x 993".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(r.close_code, 4401);
+    }
+
+    #[tokio::test]
+    async fn community_authorize_dest_allowlist() {
+        let e = CommunityEdition::new(cfg(None, &[("imap.x", 993)]));
+        let p = Principal {
+            id: "anonymous".into(),
+        };
+        assert!(e.authorize_dest(&p, "imap.x", 993).await.is_ok());
+        assert_eq!(
+            e.authorize_dest(&p, "evil.x", 25)
+                .await
+                .unwrap_err()
+                .close_code,
+            4403
+        );
+    }
+
+    #[tokio::test]
+    async fn community_admit_rate_limits() {
+        let e = CommunityEdition::new(RelayConfig {
+            max_conns_per_ip: 1,
+            ..cfg(None, &[])
+        });
+        assert!(e.admit(&hs()).await.is_ok());
+        assert_eq!(e.admit(&hs()).await.unwrap_err().close_code, 4429);
+    }
+}

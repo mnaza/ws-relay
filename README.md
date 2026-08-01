@@ -1,0 +1,101 @@
+# ws-relay
+
+> Extracted from the [wasmail](https://github.com/mnaza/wasmail) monorepo as a
+> standalone open-source crate (clean copy; git history not carried over).
+
+A generic, wasmail-agnostic **browser ↔ TCP zero-trust relay** over WebSocket.
+
+The relay is deliberately "dumb": it forwards opaque bytes and never inspects or
+logs frame contents.  It is designed to be lifted into its own crate/repo when
+the time comes.
+
+## How it works
+
+1. The browser opens a WebSocket connection to `ws-relay`.
+2. The `Origin` header is checked at the handshake against `RELAY_ORIGINS`
+   (empty = allow any). A disallowed Origin is rejected with HTTP 403.
+3. A per-IP connection rate limit is enforced. Over the limit → WS close 4429,
+   TCP is **never** dialled.
+4. The first text frame carries the token **in-band**:
+   - `CONNECT <token> <host> <port>` when `RELAY_TOKEN` is set. A missing/wrong
+     token → WS close 4401 (no dial).
+   - `CONNECT <host> <port>` when no token is configured (back-compat form).
+5. `ws-relay` checks `(host, port)` against `RELAY_ALLOW`. Denied → WS close
+   4403, TCP is **never** dialled.
+6. Allowed → dial TCP, then pipe binary WS frames ↔ raw TCP bytes bidirectionally.
+
+All four gates (Origin, rate limit, token, destination allowlist) are enforced.
+The token is sent in the CONNECT frame, **not** in an `Authorization` header.
+
+## Configuration (env vars)
+
+| Variable              | Default                          | Description                                  |
+|-----------------------|----------------------------------|----------------------------------------------|
+| `RELAY_BIND`          | `127.0.0.1:8081`                 | WebSocket listen address                     |
+| `RELAY_ALLOW`         | *(empty = deny-all)*             | Comma-separated `host:port` allowlist; empty rejects every CONNECT |
+| `RELAY_ORIGINS`       | *(empty = any)*                  | Comma-separated allowed `Origin` headers     |
+| `RELAY_TOKEN`         | *(unset = no check)*             | Token required as the first field of `CONNECT` (in-band) |
+| `RELAY_MAX_CONNS_PER_IP` | `20`                          | Max connections per client IP per window     |
+| `RELAY_MAX_CONNS`     | `500`                            | Max total concurrent connections             |
+| `RELAY_TRUST_PROXY`   | `false`                          | Key the rate limiter on the leftmost `X-Forwarded-For` entry from a trusted proxy. **Only enable when the relay is network-isolated behind that proxy** — otherwise XFF is spoofable. |
+
+## Library API
+
+```rust
+pub struct RelayConfig {
+    pub allow:              HashSet<(String, u16)>,
+    pub origins:            Vec<String>,
+    pub token:              Option<String>,
+    pub max_conns_per_ip:   u32,
+    pub max_total_conns:    usize,
+    pub trust_proxy:        bool,
+}
+
+pub fn parse_allowlist(s: &str) -> HashSet<(String, u16)>;
+
+/// `RelayEdition` is the open-core seam: `run` drives the accept loop
+/// entirely through this trait, so a different edition can be substituted
+/// without touching the core relay logic. See "Editions" below.
+pub trait RelayEdition: Send + Sync { fn edition_name(&self) -> &'static str; /* ...handshake/auth/dest/usage hooks... */ }
+pub struct CommunityEdition { /* ... */ }
+impl CommunityEdition {
+    pub fn new(config: RelayConfig) -> Self;
+}
+
+pub async fn run(listener: TcpListener, edition: Arc<dyn RelayEdition>);
+```
+
+## Editions
+
+`ws-relay` is built around a `RelayEdition` seam: the core accept loop
+(`run`/`handle_connection`) never hard-codes auth, destination policy, or
+usage tracking — it calls through a small set of trait hooks. This keeps the
+open-source relay fully self-contained while letting a hosted edition reuse
+the same core.
+
+- **Community** (this repo, open-source, self-host) — the default and fully
+  functional edition for self-hosting. Provides:
+  - a single shared token (`RELAY_TOKEN`), checked in-band on the CONNECT frame;
+  - a static destination allowlist (`RELAY_ALLOW`);
+  - an in-memory, per-IP connection rate limit;
+  - usage/connection events logged via `tracing`.
+
+- **Pro / Hosted** (private, not in this repo) — a hosted multi-tenant
+  service built by *composing* this crate through the `RelayEdition` trait
+  (the OSS relay is a component of Pro, not a fork). Adds, per tenant:
+  - authentication (beyond a single shared token);
+  - destination policy plus SSRF hardening;
+  - shared-store quotas (beyond a single process's in-memory limiter);
+  - usage metering and billing.
+
+## Running
+
+```sh
+RELAY_ALLOW="mail.example.com:993" cargo run -p ws-relay
+```
+
+## Testing
+
+```sh
+cargo test -p ws-relay
+```
