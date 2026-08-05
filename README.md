@@ -82,11 +82,20 @@ the same core.
 
 - **Pro / Hosted** (private, not in this repo) — a hosted multi-tenant
   service built by *composing* this crate through the `RelayEdition` trait
-  (the OSS relay is a component of Pro, not a fork). Adds, per tenant:
-  - authentication (beyond a single shared token);
-  - destination policy plus SSRF hardening;
-  - shared-store quotas (beyond a single process's in-memory limiter);
-  - usage metering and billing.
+  (the OSS relay is a component of Pro, not a fork). It overrides the seam's
+  policy hooks to provide, per tenant:
+  - **authentication** (`authenticate`) — signed per-tenant tokens in place of
+    a single shared token;
+  - **destination policy + SSRF hardening** (`authorize_dest`) —
+    mail-ports-only, private/reserved-IP blocking, and resolved-IP pinning in
+    place of a static allowlist;
+  - **shared-store rate limiting** (`authorize_dest`) — per-tenant connection
+    limits enforced across the whole fleet, beyond a single process's in-memory
+    limiter;
+  - **usage metering** (`record_usage`) — per-connection usage records for
+    downstream aggregation and billing.
+
+  All four are implemented; the OSS relay is unchanged by them.
 
 ## Running
 
