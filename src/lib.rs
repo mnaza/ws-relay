@@ -23,8 +23,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::{accept_hdr_async_with_config, tungstenite::Message};
 
 /// Fixed window for the per-IP rate limiter (not user-configurable today).
 /// `pub(crate)` so edition implementations (e.g. `CommunityEdition`) can
@@ -156,40 +156,55 @@ async fn handle_connection(
     let xff_ip_cb = Arc::clone(&xff_ip);
     let origin_seen: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let origin_seen_cb = Arc::clone(&origin_seen);
-    let ws_stream = match accept_hdr_async(stream, |req: &Request, resp: Response| {
-        if trust_proxy {
-            if let Some(ip) = req
-                .headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_xff_client)
-            {
-                *xff_ip_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(ip);
+    // Bound every WS message to 1 MiB. This mainly bounds the transient
+    // `opening` buffer built up during handshake inspection (default is 64
+    // MiB, which a single oversized frame could balloon to before our own
+    // `OPENING_CAP` check ever runs) — but it applies to the whole
+    // connection. That's safe for the tunnel: a WS message here carries at
+    // most one TLS record, which is protocol-capped at ~16 KiB, so 1 MiB is
+    // ~64x headroom and can never truncate legitimate tunneled traffic.
+    let ws_config = WebSocketConfig {
+        max_message_size: Some(1024 * 1024),
+        ..Default::default()
+    };
+    let ws_stream = match accept_hdr_async_with_config(
+        stream,
+        |req: &Request, resp: Response| {
+            if trust_proxy {
+                if let Some(ip) = req
+                    .headers()
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_xff_client)
+                {
+                    *xff_ip_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(ip);
+                }
             }
-        }
-        let origin_header = req
-            .headers()
-            .get("origin")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        *origin_seen_cb.lock().unwrap_or_else(|e| e.into_inner()) = origin_header.clone();
-        if origins.is_empty() {
-            return Ok(resp); // dev default: allow any origin
-        }
-        let allowed = origin_header
-            .as_deref()
-            .map(|o| origins.iter().any(|a| a == o))
-            .unwrap_or(false);
-        if allowed {
-            Ok(resp)
-        } else {
-            let e: ErrorResponse = http::Response::builder()
-                .status(403)
-                .body(Some("origin not allowed".to_string()))
-                .unwrap();
-            Err(e)
-        }
-    })
+            let origin_header = req
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            *origin_seen_cb.lock().unwrap_or_else(|e| e.into_inner()) = origin_header.clone();
+            if origins.is_empty() {
+                return Ok(resp); // dev default: allow any origin
+            }
+            let allowed = origin_header
+                .as_deref()
+                .map(|o| origins.iter().any(|a| a == o))
+                .unwrap_or(false);
+            if allowed {
+                Ok(resp)
+            } else {
+                let e: ErrorResponse = http::Response::builder()
+                    .status(403)
+                    .body(Some("origin not allowed".to_string()))
+                    .unwrap();
+                Err(e)
+            }
+        },
+        Some(ws_config),
+    )
     .await
     {
         Ok(ws) => ws,

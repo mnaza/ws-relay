@@ -313,7 +313,7 @@ pub(crate) fn build_client_hello(
 
     // --- extensions block ---
     let mut exts: Vec<u8> = Vec::new();
-    let mut push_ext = |exts: &mut Vec<u8>, ty: u16, data: &[u8]| {
+    let push_ext = |exts: &mut Vec<u8>, ty: u16, data: &[u8]| {
         exts.extend_from_slice(&be16(ty));
         exts.extend_from_slice(&be16(data.len() as u16));
         exts.extend_from_slice(data);
