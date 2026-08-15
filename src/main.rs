@@ -18,6 +18,18 @@
 //!                             trusted reverse proxy as the client IP for rate
 //!                             limiting (default: false). Only enable when the
 //!                             relay is network-isolated behind that proxy.
+//!   RELAY_REQUIRE_TLS       — require the first tunneled bytes to be a TLS
+//!                             ClientHello (default: false = off, no
+//!                             inspection).
+//!   RELAY_REQUIRE_SNI_MATCH — require the ClientHello SNI to equal the
+//!                             CONNECT host (case-insensitive, trailing-dot-
+//!                             normalized) (default: false = off).
+//!   RELAY_CLIENT_JA4        — comma-separated allowlist of client JA4
+//!                             fingerprints (raw/unhashed JA4r; default:
+//!                             empty = off).
+//!   RELAY_JA4_ENFORCE       — when RELAY_CLIENT_JA4 is set: false = observe
+//!                             (log mismatch, allow), true = enforce (reject
+//!                             mismatch) (default: false = observe).
 
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -77,6 +89,36 @@ async fn main() {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    let require_tls: bool = std::env::var("RELAY_REQUIRE_TLS")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let require_sni_match: bool = std::env::var("RELAY_REQUIRE_SNI_MATCH")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let client_ja4: Vec<String> = std::env::var("RELAY_CLIENT_JA4")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let ja4_enforce: bool = std::env::var("RELAY_JA4_ENFORCE")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let inspect = ws_relay::InspectConfig {
+        require_tls,
+        require_sni_match,
+        client_ja4,
+        ja4_enforce,
+    };
+
     let config = Arc::new(RelayConfig {
         allow,
         origins,
@@ -107,8 +149,14 @@ async fn main() {
         );
     }
 
-    let edition: Arc<dyn RelayEdition> = Arc::new(CommunityEdition::new((*config).clone()));
+    let ja4_pins = inspect.client_ja4.len();
+    let edition: Arc<dyn RelayEdition> =
+        Arc::new(CommunityEdition::new((*config).clone()).with_inspection(inspect));
     eprintln!("ws-relay edition: {}", edition.edition_name());
+    eprintln!(
+        "ws-relay: require_tls={require_tls} require_sni_match={require_sni_match} \
+         ja4_pins={ja4_pins} ja4_enforce={ja4_enforce}"
+    );
     eprintln!(
         "ws-relay: a hosted/Pro edition (multi-tenant auth, quotas, usage billing) exists — \
          see the README's Editions section."

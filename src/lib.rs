@@ -4,11 +4,12 @@
 //! never logs frame contents.  TLS termination is out of scope for Plan 1.
 
 pub mod edition;
+mod handshake;
 pub mod ratelimit;
 
 pub use edition::{
-    AdmitGuard, Authed, CommunityEdition, ConnectRequest, Dest, HandshakeCtx, Principal, Reject,
-    RelayEdition, UsageEvent, UsagePhase,
+    AdmitGuard, Authed, CommunityEdition, ConnectRequest, Dest, HandshakeCtx, InspectConfig,
+    OpenVerdict, Principal, Reject, RelayEdition, UsageEvent, UsagePhase,
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -22,13 +23,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::{accept_hdr_async_with_config, tungstenite::Message};
 
 /// Fixed window for the per-IP rate limiter (not user-configurable today).
 /// `pub(crate)` so edition implementations (e.g. `CommunityEdition`) can
 /// build their own `Limiter` with the same window as the core accept loop.
 pub(crate) const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Hard cap on bytes buffered while inspecting the opening handshake. Larger
+/// than any legitimate ClientHello; exceeding it is treated as non-TLS.
+const OPENING_CAP: usize = 8 * 1024;
 
 /// Runtime configuration for the relay.
 ///
@@ -151,40 +156,55 @@ async fn handle_connection(
     let xff_ip_cb = Arc::clone(&xff_ip);
     let origin_seen: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let origin_seen_cb = Arc::clone(&origin_seen);
-    let ws_stream = match accept_hdr_async(stream, |req: &Request, resp: Response| {
-        if trust_proxy {
-            if let Some(ip) = req
-                .headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_xff_client)
-            {
-                *xff_ip_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(ip);
+    // Bound every WS message to 1 MiB. This mainly bounds the transient
+    // `opening` buffer built up during handshake inspection (default is 64
+    // MiB, which a single oversized frame could balloon to before our own
+    // `OPENING_CAP` check ever runs) — but it applies to the whole
+    // connection. That's safe for the tunnel: a WS message here carries at
+    // most one TLS record, which is protocol-capped at ~16 KiB, so 1 MiB is
+    // ~64x headroom and can never truncate legitimate tunneled traffic.
+    let ws_config = WebSocketConfig {
+        max_message_size: Some(1024 * 1024),
+        ..Default::default()
+    };
+    let ws_stream = match accept_hdr_async_with_config(
+        stream,
+        |req: &Request, resp: Response| {
+            if trust_proxy {
+                if let Some(ip) = req
+                    .headers()
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_xff_client)
+                {
+                    *xff_ip_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(ip);
+                }
             }
-        }
-        let origin_header = req
-            .headers()
-            .get("origin")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        *origin_seen_cb.lock().unwrap_or_else(|e| e.into_inner()) = origin_header.clone();
-        if origins.is_empty() {
-            return Ok(resp); // dev default: allow any origin
-        }
-        let allowed = origin_header
-            .as_deref()
-            .map(|o| origins.iter().any(|a| a == o))
-            .unwrap_or(false);
-        if allowed {
-            Ok(resp)
-        } else {
-            let e: ErrorResponse = http::Response::builder()
-                .status(403)
-                .body(Some("origin not allowed".to_string()))
-                .unwrap();
-            Err(e)
-        }
-    })
+            let origin_header = req
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            *origin_seen_cb.lock().unwrap_or_else(|e| e.into_inner()) = origin_header.clone();
+            if origins.is_empty() {
+                return Ok(resp); // dev default: allow any origin
+            }
+            let allowed = origin_header
+                .as_deref()
+                .map(|o| origins.iter().any(|a| a == o))
+                .unwrap_or(false);
+            if allowed {
+                Ok(resp)
+            } else {
+                let e: ErrorResponse = http::Response::builder()
+                    .status(403)
+                    .body(Some("origin not allowed".to_string()))
+                    .unwrap();
+                Err(e)
+            }
+        },
+        Some(ws_config),
+    )
     .await
     {
         Ok(ws) => ws,
@@ -285,6 +305,57 @@ async fn handle_connection(
     set_nodelay_best_effort(&tcp);
     let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
 
+    // ── Step 3.5: opening-handshake inspection (opt-in) ───────────────────────
+    // When the edition wants it, verify the first client→server bytes before
+    // forwarding ANY of them upstream. Implicit TLS is client-first, so we read
+    // only the WS client here; the upstream stays silent until it gets the
+    // ClientHello. Nothing is written to `tcp_tx` until an `Allow` verdict — a
+    // rejected connection dialed the upstream but sent it zero bytes.
+    let mut bytes_up: u64 = 0; // WS client → upstream TCP (incl. buffered opening)
+    if edition.inspects_open() {
+        let mut opening: Vec<u8> = Vec::new();
+        loop {
+            match ws_rx.next().await {
+                Some(Ok(Message::Binary(data))) => {
+                    bytes_up += data.len() as u64;
+                    opening.extend_from_slice(&data);
+                }
+                // Client hung up mid-handshake: drop the upstream, no reject frame.
+                Some(Ok(Message::Close(_))) | None => return,
+                Some(Ok(_)) => continue, // ignore text/ping/pong during opening
+                Some(Err(_)) => return,
+            }
+            match edition.inspect_open(&dest, &opening) {
+                OpenVerdict::Allow => {
+                    if tcp_tx.write_all(&opening).await.is_err() {
+                        return;
+                    }
+                    break;
+                }
+                OpenVerdict::NeedMore => {
+                    if opening.len() > OPENING_CAP {
+                        let _ = ws_tx
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::from(4403u16),
+                                reason: "handshake too large".into(),
+                            })))
+                            .await;
+                        return;
+                    }
+                }
+                OpenVerdict::Reject(r) => {
+                    let _ = ws_tx
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::from(r.close_code),
+                            reason: r.reason.into(),
+                        })))
+                        .await;
+                    return;
+                }
+            }
+        }
+    }
+
     // Usage: connection is open and dialed. Community no-ops this.
     edition.record_usage(
         &authed.principal,
@@ -305,7 +376,6 @@ async fn handle_connection(
     // client. Never log frame contents. Both awaited select branches
     // (`AsyncReadExt::read` and the tungstenite stream's `next`) are
     // cancellation-safe, so the branch the loop doesn't pick loses no data.
-    let mut bytes_up: u64 = 0; // WS client → upstream TCP
     let mut bytes_down: u64 = 0; // upstream TCP → WS client
     let mut buf = vec![0u8; 65536];
     loop {
