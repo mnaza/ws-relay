@@ -21,6 +21,9 @@
 //!   RELAY_REQUIRE_TLS       — require the first tunneled bytes to be a TLS
 //!                             ClientHello (default: false = off, no
 //!                             inspection).
+//!   RELAY_REQUIRE_SNI_MATCH — require the ClientHello SNI to equal the
+//!                             CONNECT host (case-insensitive, trailing-dot-
+//!                             normalized) (default: false = off).
 
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -85,9 +88,14 @@ async fn main() {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    let require_sni_match: bool = std::env::var("RELAY_REQUIRE_SNI_MATCH")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     let inspect = ws_relay::InspectConfig {
         require_tls,
-        require_sni_match: false,
+        require_sni_match,
         client_ja4: Vec::new(),
         ja4_enforce: false,
     };
@@ -125,7 +133,7 @@ async fn main() {
     let edition: Arc<dyn RelayEdition> =
         Arc::new(CommunityEdition::new((*config).clone()).with_inspection(inspect));
     eprintln!("ws-relay edition: {}", edition.edition_name());
-    eprintln!("ws-relay: require_tls={require_tls}");
+    eprintln!("ws-relay: require_tls={require_tls} require_sni_match={require_sni_match}");
     eprintln!(
         "ws-relay: a hosted/Pro edition (multi-tenant auth, quotas, usage billing) exists — \
          see the README's Editions section."

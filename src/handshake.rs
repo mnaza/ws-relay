@@ -18,9 +18,12 @@ pub enum HelloParse {
     Malformed,
 }
 
-/// Parsed ClientHello. Fields are added in later tasks (SNI, JA4 inputs).
+/// Parsed ClientHello. Further fields are added in later tasks (JA4 inputs).
 #[derive(Debug, PartialEq, Eq)]
-pub struct ClientHello {}
+pub struct ClientHello {
+    /// The server_name (SNI) from the ClientHello, if present.
+    pub sni: Option<String>,
+}
 
 /// Parse `buf` (accumulated client→server bytes) as a single-record TLS
 /// ClientHello. Detection only: validates record + handshake framing.
@@ -54,7 +57,90 @@ pub fn parse_client_hello(buf: &[u8]) -> HelloParse {
     if body.len() < 4 + hs_len {
         return HelloParse::Malformed; // handshake claims more than the record holds
     }
-    HelloParse::Ok(ClientHello {})
+    let msg = &body[4..4 + hs_len];
+    match parse_ch_body(msg) {
+        Some(sni) => HelloParse::Ok(ClientHello { sni }),
+        None => HelloParse::Malformed,
+    }
+}
+
+/// Walk the ClientHello message body, returning `Some(sni_option)` when the
+/// framing is well-formed (SNI may still be absent → `Some(None)`), or `None`
+/// when any length runs past the buffer (malformed).
+fn parse_ch_body(msg: &[u8]) -> Option<Option<String>> {
+    let mut p = 0usize;
+    // client_version(2) + random(32)
+    p = p.checked_add(34)?;
+    if p > msg.len() {
+        return None;
+    }
+    // session_id: 1-byte length + data
+    let sid_len = *msg.get(p)? as usize;
+    p += 1;
+    p = p.checked_add(sid_len)?;
+    if p > msg.len() {
+        return None;
+    }
+    // cipher_suites: 2-byte length + data
+    let cs_len = u16::from_be_bytes([*msg.get(p)?, *msg.get(p + 1)?]) as usize;
+    p += 2;
+    p = p.checked_add(cs_len)?;
+    if p > msg.len() {
+        return None;
+    }
+    // compression_methods: 1-byte length + data
+    let cm_len = *msg.get(p)? as usize;
+    p += 1;
+    p = p.checked_add(cm_len)?;
+    if p > msg.len() {
+        return None;
+    }
+    // extensions: optional. If absent, no SNI.
+    if p == msg.len() {
+        return Some(None);
+    }
+    let ext_total = u16::from_be_bytes([*msg.get(p)?, *msg.get(p + 1)?]) as usize;
+    p += 2;
+    let ext_end = p.checked_add(ext_total)?;
+    if ext_end > msg.len() {
+        return None;
+    }
+    let mut sni = None;
+    while p + 4 <= ext_end {
+        let ty = u16::from_be_bytes([msg[p], msg[p + 1]]);
+        let len = u16::from_be_bytes([msg[p + 2], msg[p + 3]]) as usize;
+        p += 4;
+        if p + len > ext_end {
+            return None;
+        }
+        let data = &msg[p..p + len];
+        if ty == 0x0000 {
+            sni = parse_sni(data);
+        }
+        p += len;
+    }
+    Some(sni)
+}
+
+/// Parse the server_name extension data, returning the first host_name.
+fn parse_sni(data: &[u8]) -> Option<String> {
+    if data.len() < 2 {
+        return None;
+    }
+    let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    let list = data.get(2..2 + list_len)?;
+    let mut p = 0usize;
+    while p + 3 <= list.len() {
+        let name_type = list[p];
+        let nlen = u16::from_be_bytes([list[p + 1], list[p + 2]]) as usize;
+        p += 3;
+        let name = list.get(p..p + nlen)?;
+        if name_type == 0x00 {
+            return String::from_utf8(name.to_vec()).ok();
+        }
+        p += nlen;
+    }
+    None
 }
 
 /// Test-only ClientHello builder shared across tasks. `sni` adds a server_name
@@ -163,9 +249,14 @@ mod tests {
 
     #[test]
     fn detects_a_clienthello() {
-        // record: 0x16, ver 0x0303, len 6; body: hs 0x01, hs_len 2, 2 bytes.
-        let hello = [0x16, 0x03, 0x03, 0x00, 0x06, 0x01, 0x00, 0x00, 0x02, 0xAA, 0xBB];
-        assert_eq!(parse_client_hello(&hello), HelloParse::Ok(ClientHello {}));
+        // A minimal well-formed ClientHello (no SNI, no extensions) — the body
+        // walk (T2) requires a structurally complete message, so this uses the
+        // shared fixture rather than a hand-rolled truncated body.
+        let hello = build_client_hello(0x0303, &[0x1301], None, &[], &[], &[], &[]);
+        assert_eq!(
+            parse_client_hello(&hello),
+            HelloParse::Ok(ClientHello { sni: None })
+        );
     }
 
     #[test]
@@ -190,5 +281,23 @@ mod tests {
         // Handshake record whose message type is 0x02 (ServerHello), not 0x01.
         let sh = [0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
         assert_eq!(parse_client_hello(&sh), HelloParse::Malformed);
+    }
+
+    #[test]
+    fn extracts_sni() {
+        let hello = build_client_hello(0x0303, &[0x1301], Some("mail.example"), &[], &[], &[], &[]);
+        match parse_client_hello(&hello) {
+            HelloParse::Ok(ch) => assert_eq!(ch.sni.as_deref(), Some("mail.example")),
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sni_absent_is_none() {
+        let hello = build_client_hello(0x0303, &[0x1301], None, &[], &[], &[], &[]);
+        match parse_client_hello(&hello) {
+            HelloParse::Ok(ch) => assert!(ch.sni.is_none()),
+            other => panic!("expected Ok, got {other:?}"),
+        }
     }
 }

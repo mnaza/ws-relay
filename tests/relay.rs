@@ -650,8 +650,27 @@ async fn spawn_relay_with_inspection(config: Arc<RelayConfig>, inspect: InspectC
 
 // A minimal, structurally valid ClientHello (detection-level).
 fn sample_client_hello() -> Vec<u8> {
-    // record 0x16, ver 0x0303, len 6; body: hs 0x01, hs_len 2, 2 payload bytes.
-    vec![0x16, 0x03, 0x03, 0x00, 0x06, 0x01, 0x00, 0x00, 0x02, 0xAA, 0xBB]
+    // A minimal but structurally complete ClientHello (client_version +
+    // zeroed random + empty session_id/cipher_suites/compression_methods, no
+    // extensions) — the T2 body walk requires a well-formed message, not just
+    // a record/handshake header.
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&[0x03, 0x03]); // client_version
+    msg.extend_from_slice(&[0u8; 32]); // random
+    msg.push(0x00); // session_id length
+    msg.extend_from_slice(&[0x00, 0x00]); // cipher_suites length
+    msg.push(0x00); // compression_methods length
+
+    let mut hs = vec![0x01]; // ClientHello
+    let l = msg.len();
+    hs.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8]);
+    hs.extend_from_slice(&msg);
+
+    let mut rec = vec![0x16, 0x03, 0x03];
+    let hl = hs.len();
+    rec.extend_from_slice(&[(hl >> 8) as u8, hl as u8]);
+    rec.extend_from_slice(&hs);
+    rec
 }
 
 // Upstream that accepts one connection and reports how many bytes it received

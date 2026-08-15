@@ -324,7 +324,7 @@ impl RelayEdition for CommunityEdition {
         self.inspect.any()
     }
 
-    fn inspect_open(&self, _dest: &Dest, opening: &[u8]) -> OpenVerdict {
+    fn inspect_open(&self, dest: &Dest, opening: &[u8]) -> OpenVerdict {
         use crate::handshake::{parse_client_hello, HelloParse};
         match parse_client_hello(opening) {
             HelloParse::Incomplete => OpenVerdict::NeedMore,
@@ -336,8 +336,23 @@ impl RelayEdition for CommunityEdition {
                 close_code: 4403,
                 reason: "malformed TLS handshake".into(),
             }),
-            // Detection passed. SNI (T2) and JA4 (T3) checks slot in here.
-            HelloParse::Ok(_hello) => OpenVerdict::Allow,
+            HelloParse::Ok(hello) => {
+                if self.inspect.require_sni_match {
+                    let host_ok = hello
+                        .sni
+                        .as_deref()
+                        .map(|s| sni_eq(s, &dest.host))
+                        .unwrap_or(false);
+                    if !host_ok {
+                        return OpenVerdict::Reject(Reject {
+                            close_code: 4403,
+                            reason: "SNI mismatch".into(),
+                        });
+                    }
+                }
+                // JA4 (T3) slots in here.
+                OpenVerdict::Allow
+            }
         }
     }
 
@@ -354,6 +369,12 @@ impl RelayEdition for CommunityEdition {
             );
         }
     }
+}
+
+/// Case-insensitive, trailing-dot-normalized hostname equality.
+fn sni_eq(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim_end_matches('.'))
 }
 
 #[cfg(test)]
@@ -476,6 +497,38 @@ mod tests {
             e.inspect_open(&dest, b"EHLO evil\r\n"),
             OpenVerdict::Reject(_)
         ));
+    }
+
+    #[test]
+    fn sni_match_accepts_equal_rejects_different() {
+        use crate::handshake::build_client_hello;
+        let e = CommunityEdition::new(cfg(None, &[])).with_inspection(InspectConfig {
+            require_sni_match: true,
+            ..Default::default()
+        });
+        let dest = Dest {
+            host: "mail.example".into(),
+            port: 993,
+        };
+        let good = build_client_hello(0x0303, &[0x1301], Some("mail.example"), &[], &[], &[], &[]);
+        let bad = build_client_hello(0x0303, &[0x1301], Some("evil.example"), &[], &[], &[], &[]);
+        assert!(matches!(e.inspect_open(&dest, &good), OpenVerdict::Allow));
+        assert!(matches!(e.inspect_open(&dest, &bad), OpenVerdict::Reject(_)));
+    }
+
+    #[test]
+    fn sni_match_is_case_and_dot_insensitive() {
+        use crate::handshake::build_client_hello;
+        let e = CommunityEdition::new(cfg(None, &[])).with_inspection(InspectConfig {
+            require_sni_match: true,
+            ..Default::default()
+        });
+        let dest = Dest {
+            host: "Mail.Example".into(),
+            port: 993,
+        };
+        let hello = build_client_hello(0x0303, &[0x1301], Some("mail.example."), &[], &[], &[], &[]);
+        assert!(matches!(e.inspect_open(&dest, &hello), OpenVerdict::Allow));
     }
 
     #[test]
