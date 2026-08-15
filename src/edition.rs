@@ -350,7 +350,18 @@ impl RelayEdition for CommunityEdition {
                         });
                     }
                 }
-                // JA4 (T3) slots in here.
+                if !self.inspect.client_ja4.is_empty() {
+                    let fp = hello.ja4r();
+                    if !self.inspect.client_ja4.iter().any(|p| p == &fp) {
+                        if self.inspect.ja4_enforce {
+                            return OpenVerdict::Reject(Reject {
+                                close_code: 4403,
+                                reason: "client fingerprint not allowed".into(),
+                            });
+                        }
+                        tracing::warn!(ja4 = %fp, "JA4 fingerprint not in allowlist (observe)");
+                    }
+                }
                 OpenVerdict::Allow
             }
         }
@@ -529,6 +540,44 @@ mod tests {
         };
         let hello = build_client_hello(0x0303, &[0x1301], Some("mail.example."), &[], &[], &[], &[]);
         assert!(matches!(e.inspect_open(&dest, &hello), OpenVerdict::Allow));
+    }
+
+    fn wasmail_hello() -> Vec<u8> {
+        crate::handshake::build_client_hello(
+            0x0303, &[0x1301, 0x1302], Some("mail.x"), &["h2"],
+            &[0x0403, 0x0804], &[0x0304], &[],
+        )
+    }
+
+    #[test]
+    fn ja4_enforce_rejects_unknown_allows_known() {
+        let known = "t13d0204h2_1301,1302_000d,002b_0403,0804".to_string();
+        let dest = Dest { host: "mail.x".into(), port: 993 };
+
+        let allow_e = CommunityEdition::new(cfg(None, &[])).with_inspection(InspectConfig {
+            client_ja4: vec![known.clone()],
+            ja4_enforce: true,
+            ..Default::default()
+        });
+        assert!(matches!(allow_e.inspect_open(&dest, &wasmail_hello()), OpenVerdict::Allow));
+
+        let deny_e = CommunityEdition::new(cfg(None, &[])).with_inspection(InspectConfig {
+            client_ja4: vec!["t13d0000_..._..._".to_string()],
+            ja4_enforce: true,
+            ..Default::default()
+        });
+        assert!(matches!(deny_e.inspect_open(&dest, &wasmail_hello()), OpenVerdict::Reject(_)));
+    }
+
+    #[test]
+    fn ja4_observe_allows_unknown() {
+        let dest = Dest { host: "mail.x".into(), port: 993 };
+        let e = CommunityEdition::new(cfg(None, &[])).with_inspection(InspectConfig {
+            client_ja4: vec!["nonmatching".to_string()],
+            ja4_enforce: false, // observe
+            ..Default::default()
+        });
+        assert!(matches!(e.inspect_open(&dest, &wasmail_hello()), OpenVerdict::Allow));
     }
 
     #[test]
