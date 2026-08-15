@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 // Pull in the library functions we need to test.
-use ws_relay::{parse_allowlist, run, CommunityEdition, RelayConfig, RelayEdition};
+use ws_relay::{parse_allowlist, run, CommunityEdition, InspectConfig, RelayConfig, RelayEdition};
 
 // ---------------------------------------------------------------------------
 // Helper: tiny TCP echo server (returns its bound port)
@@ -630,4 +630,125 @@ async fn test_trust_proxy_false_ignores_xff_keys_on_peer() {
         Some(4429),
         "2nd request (different XFF, same peer) should be rate-limited, got {p2:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Opening-handshake inspection (opt-in TLS detection)
+// ---------------------------------------------------------------------------
+
+// A relay whose CommunityEdition has inspection enabled.
+async fn spawn_relay_with_inspection(config: Arc<RelayConfig>, inspect: InspectConfig) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let edition: Arc<dyn RelayEdition> =
+        Arc::new(CommunityEdition::new((*config).clone()).with_inspection(inspect));
+    tokio::spawn(async move {
+        run(listener, edition).await;
+    });
+    port
+}
+
+// A minimal, structurally valid ClientHello (detection-level).
+fn sample_client_hello() -> Vec<u8> {
+    // record 0x16, ver 0x0303, len 6; body: hs 0x01, hs_len 2, 2 payload bytes.
+    vec![0x16, 0x03, 0x03, 0x00, 0x06, 0x01, 0x00, 0x00, 0x02, 0xAA, 0xBB]
+}
+
+// Upstream that accepts one connection and reports how many bytes it received
+// before EOF (0 = dialed but nothing forwarded).
+async fn spawn_counting_server() -> (u16, tokio::sync::oneshot::Receiver<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 4096];
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                stream.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Err(_) => break, // EOF or timeout
+                Ok(Ok(n)) => total += n,
+                Ok(Err(_)) => break,
+            }
+        }
+        let _ = tx.send(total);
+    });
+    (port, rx)
+}
+
+// Test 12: require_tls + valid ClientHello → forwarded, echoed back.
+#[tokio::test]
+async fn test_require_tls_allows_clienthello_round_trip() {
+    let echo_port = spawn_echo_server().await;
+    let mut allow = HashSet::new();
+    allow.insert(("127.0.0.1".to_string(), echo_port));
+    let relay_port = spawn_relay_with_inspection(
+        make_config(allow),
+        InspectConfig {
+            require_tls: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let url = format!("ws://127.0.0.1:{relay_port}");
+    let (mut ws, _) = connect_async(&url).await.expect("WS connect");
+    ws.send(Message::Text(format!("CONNECT 127.0.0.1 {echo_port}")))
+        .await
+        .unwrap();
+    let hello = sample_client_hello();
+    ws.send(Message::Binary(hello.clone().into())).await.unwrap();
+
+    let reply = ws.next().await.expect("no reply").expect("WS error");
+    match reply {
+        Message::Binary(data) => assert_eq!(data.as_slice(), hello.as_slice()),
+        other => panic!("expected Binary echo, got {other:?}"),
+    }
+}
+
+// Test 13: require_tls + plaintext first frame → close 4403, upstream got 0 bytes.
+#[tokio::test]
+async fn test_require_tls_rejects_plaintext_no_bytes_upstream() {
+    let (up_port, up_rx) = spawn_counting_server().await;
+    let mut allow = HashSet::new();
+    allow.insert(("127.0.0.1".to_string(), up_port));
+    let relay_port = spawn_relay_with_inspection(
+        make_config(allow),
+        InspectConfig {
+            require_tls: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let url = format!("ws://127.0.0.1:{relay_port}");
+    let (mut ws, _) = connect_async(&url).await.expect("WS connect");
+    ws.send(Message::Text(format!("CONNECT 127.0.0.1 {up_port}")))
+        .await
+        .unwrap();
+    ws.send(Message::Binary(b"EHLO evil\r\n".as_slice().into()))
+        .await
+        .unwrap();
+
+    let mut code: Option<u16> = None;
+    while let Some(msg) = ws.next().await {
+        match msg {
+            Ok(Message::Close(Some(frame))) => {
+                code = Some(u16::from(frame.code));
+                break;
+            }
+            Ok(Message::Close(None)) | Err(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(code, Some(4403), "expected 4403 for plaintext, got {code:?}");
+    let received = up_rx.await.expect("counting server dropped");
+    assert_eq!(received, 0, "upstream must receive zero bytes on reject");
 }

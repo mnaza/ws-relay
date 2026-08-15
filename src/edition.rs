@@ -15,6 +15,39 @@ use crate::{
 };
 use std::net::IpAddr;
 
+/// Verdict over the client bytes accumulated at connection open.
+pub enum OpenVerdict {
+    /// Release the buffered bytes to the upstream and start the pump.
+    Allow,
+    /// Keep reading — more bytes are needed to decide.
+    NeedMore,
+    /// Close both sides with this rejection.
+    Reject(Reject),
+}
+
+/// Opt-in handshake-inspection settings for `CommunityEdition`. All off by
+/// default; kept out of `RelayConfig` so existing constructors are unchanged.
+#[derive(Clone, Default)]
+pub struct InspectConfig {
+    /// Require the opening bytes to be a TLS ClientHello (`RELAY_REQUIRE_TLS`).
+    pub require_tls: bool,
+    /// Require the ClientHello SNI to equal the CONNECT host
+    /// (`RELAY_REQUIRE_SNI_MATCH`). Implies ClientHello detection.
+    pub require_sni_match: bool,
+    /// Allowlist of client JA4 fingerprints (`RELAY_CLIENT_JA4`; empty = off).
+    pub client_ja4: Vec<String>,
+    /// When a JA4 list is set: false = observe (log mismatch, allow),
+    /// true = enforce (reject mismatch) (`RELAY_JA4_ENFORCE`).
+    pub ja4_enforce: bool,
+}
+
+impl InspectConfig {
+    /// Is any check enabled? Drives `inspects_open()`.
+    pub fn any(&self) -> bool {
+        self.require_tls || self.require_sni_match || !self.client_ja4.is_empty()
+    }
+}
+
 /// Everything known about an incoming connection at WebSocket-handshake time,
 /// before any CONNECT frame has been read.
 pub struct HandshakeCtx {
@@ -152,6 +185,18 @@ pub trait RelayEdition: Send + Sync {
     /// Report a usage/metering data point for `principal`'s connection.
     /// Community may no-op or log; Pro may forward to a billing pipeline.
     fn record_usage(&self, principal: &Principal, ev: UsageEvent);
+
+    /// Does this edition need to inspect the opening client bytes? `false`
+    /// (default) means the pump splices immediately, exactly as before.
+    fn inspects_open(&self) -> bool {
+        false
+    }
+
+    /// Verdict over the client bytes accumulated so far at connection open.
+    /// Default allows everything (no inspection).
+    fn inspect_open(&self, _dest: &Dest, _opening: &[u8]) -> OpenVerdict {
+        OpenVerdict::Allow
+    }
 }
 
 /// The OSS default edition: today's free-standing, config-driven relay
@@ -164,12 +209,23 @@ pub trait RelayEdition: Send + Sync {
 pub struct CommunityEdition {
     config: RelayConfig,
     limiter: Limiter,
+    inspect: InspectConfig,
 }
 
 impl CommunityEdition {
     pub fn new(config: RelayConfig) -> Self {
         let limiter = Limiter::new(config.max_conns_per_ip, RATE_LIMIT_WINDOW);
-        Self { config, limiter }
+        Self {
+            config,
+            limiter,
+            inspect: InspectConfig::default(),
+        }
+    }
+
+    /// Opt into handshake inspection (OSS binary uses this; unset = off).
+    pub fn with_inspection(mut self, inspect: InspectConfig) -> Self {
+        self.inspect = inspect;
+        self
     }
 }
 
@@ -261,6 +317,27 @@ impl RelayEdition for CommunityEdition {
                 close_code: 4403,
                 reason: format!("{host}:{port} not in allowlist"),
             })
+        }
+    }
+
+    fn inspects_open(&self) -> bool {
+        self.inspect.any()
+    }
+
+    fn inspect_open(&self, _dest: &Dest, opening: &[u8]) -> OpenVerdict {
+        use crate::handshake::{parse_client_hello, HelloParse};
+        match parse_client_hello(opening) {
+            HelloParse::Incomplete => OpenVerdict::NeedMore,
+            HelloParse::NotTls => OpenVerdict::Reject(Reject {
+                close_code: 4403,
+                reason: "non-TLS payload".into(),
+            }),
+            HelloParse::Malformed => OpenVerdict::Reject(Reject {
+                close_code: 4403,
+                reason: "malformed TLS handshake".into(),
+            }),
+            // Detection passed. SNI (T2) and JA4 (T3) checks slot in here.
+            HelloParse::Ok(_hello) => OpenVerdict::Allow,
         }
     }
 
@@ -373,5 +450,49 @@ mod tests {
         });
         assert!(e.admit(&hs()).await.is_ok());
         assert_eq!(e.admit(&hs()).await.unwrap_err().close_code, 4429);
+    }
+
+    #[test]
+    fn inspects_open_off_by_default() {
+        let e = CommunityEdition::new(cfg(None, &[]));
+        assert!(!e.inspects_open());
+    }
+
+    #[test]
+    fn require_tls_allows_clienthello_rejects_plaintext() {
+        use crate::handshake::build_client_hello;
+        let e = CommunityEdition::new(cfg(None, &[])).with_inspection(InspectConfig {
+            require_tls: true,
+            ..Default::default()
+        });
+        assert!(e.inspects_open());
+        let dest = Dest {
+            host: "mail.x".into(),
+            port: 993,
+        };
+        let hello = build_client_hello(0x0303, &[0x1301], None, &[], &[], &[], &[]);
+        assert!(matches!(e.inspect_open(&dest, &hello), OpenVerdict::Allow));
+        assert!(matches!(
+            e.inspect_open(&dest, b"EHLO evil\r\n"),
+            OpenVerdict::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn require_tls_needs_more_on_partial() {
+        let e = CommunityEdition::new(cfg(None, &[])).with_inspection(InspectConfig {
+            require_tls: true,
+            ..Default::default()
+        });
+        let dest = Dest {
+            host: "mail.x".into(),
+            port: 993,
+        };
+        // Record header only, promising a longer body.
+        let partial = [0x16, 0x03, 0x03, 0x00, 0x40, 0x01];
+        assert!(matches!(
+            e.inspect_open(&dest, &partial),
+            OpenVerdict::NeedMore
+        ));
     }
 }
