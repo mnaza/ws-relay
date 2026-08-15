@@ -97,6 +97,18 @@ Both are **synchronous** (no I/O — pure parsing over `opening`), matching the
 synchronous `record_usage`. `Dest` is the already-authorized destination
 (post-SSRF); `inspect_open` uses `dest.host` for the SNI-match check.
 
+**Both hooks carry default implementations** so existing `RelayEdition`
+implementors compile unchanged (honoring "no `ws-relay-pro` change this slice"):
+
+```rust
+fn inspects_open(&self) -> bool { false }
+fn inspect_open(&self, _dest: &Dest, _opening: &[u8]) -> OpenVerdict { OpenVerdict::Allow }
+```
+
+`ProEdition` inherits these defaults — inspection off, no code change — and a
+future Pro slice can override them for per-tenant fingerprints. Only
+`CommunityEdition` overrides them here.
+
 ### Separation of concerns
 
 - **Core owns the byte plumbing.** It buffers the first client→server frames,
@@ -199,18 +211,41 @@ arrives — a non-`0x16` first byte is never TLS regardless of length.
 
 ## Config surface
 
-New `RelayConfig` fields (all with off defaults, parsed in the binary's env
-loader, mirrored into `CommunityEdition`):
+Inspection config lives in a **new `InspectConfig` struct — not in
+`RelayConfig`** (adding fields to `RelayConfig` would break `ws-relay-pro`'s
+struct literals). `CommunityEdition` holds one and reads it in `inspect_open`:
 
 ```rust
-pub struct RelayConfig {
-    // ... existing fields ...
-    pub require_tls:        bool,        // RELAY_REQUIRE_TLS
-    pub require_sni_match:  bool,        // RELAY_REQUIRE_SNI_MATCH
-    pub client_ja4:         Vec<String>, // RELAY_CLIENT_JA4 (empty = off)
-    pub ja4_enforce:        bool,        // RELAY_JA4_ENFORCE
+#[derive(Clone, Default)]
+pub struct InspectConfig {
+    pub require_tls:       bool,        // RELAY_REQUIRE_TLS
+    pub require_sni_match: bool,        // RELAY_REQUIRE_SNI_MATCH
+    pub client_ja4:        Vec<String>, // RELAY_CLIENT_JA4 (empty = off)
+    pub ja4_enforce:       bool,        // RELAY_JA4_ENFORCE
+}
+impl InspectConfig {
+    /// Any check enabled? Drives `inspects_open()`.
+    pub fn any(&self) -> bool {
+        self.require_tls || self.require_sni_match || !self.client_ja4.is_empty()
+    }
 }
 ```
+
+`CommunityEdition::new(config)` keeps its signature (so `ws-relay-pro`'s call is
+unchanged) and defaults inspection **off**; the OSS binary opts in with a
+non-breaking builder:
+
+```rust
+impl CommunityEdition {
+    pub fn new(config: RelayConfig) -> Self;                 // unchanged; inspect = default (off)
+    pub fn with_inspection(self, inspect: InspectConfig) -> Self;  // new; OSS main.rs uses it
+}
+```
+
+`inspects_open()` returns `self.inspect.any()`. The binary's env loader
+(`main.rs`) parses the four vars into an `InspectConfig` and calls
+`.with_inspection(..)`. `ws-relay-pro` calls neither the builder nor the new
+env, so it is untouched and inspection-disabled.
 
 **OSS default posture: all off** — a fresh self-host behaves exactly as today.
 **wasmail production posture (documented, not defaulted):** enable all three
@@ -273,11 +308,12 @@ changing the OSS default.
 The checks are not independent — 2 and 3 stand on the buffered ClientHello and
 the seam wiring from 1 — so this is one spec, built as three tasks:
 
-1. **Plumbing + detection.** `OpenVerdict` + the two seam hooks; core opening
-   phase (buffer, cap, `NeedMore`, flush-on-Allow, reject-drops-upstream);
-   `CommunityEdition::inspects_open`/`inspect_open` with `RELAY_REQUIRE_TLS`
-   only (ClientHello byte detection); config field + env wiring; unit +
-   integration + behavior-preservation tests.
+1. **Plumbing + detection.** `OpenVerdict` + the two seam hooks (with default
+   impls); core opening phase (buffer, cap, `NeedMore`, flush-on-Allow,
+   reject-drops-upstream); `InspectConfig` + `CommunityEdition::with_inspection`
+   + `inspects_open`/`inspect_open` with `RELAY_REQUIRE_TLS` only (ClientHello
+   byte detection); `main.rs` env wiring; unit + integration +
+   behavior-preservation tests.
 2. **SNI bind.** ClientHello walk + SNI extraction; `RELAY_REQUIRE_SNI_MATCH`
    (SNI == `dest.host`); implies detection; unit tests.
 3. **JA4 pin.** `JA4_r` builder (cipher/extension/sigalg walk, GREASE strip);
