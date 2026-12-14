@@ -722,7 +722,7 @@ async fn test_require_tls_allows_clienthello_round_trip() {
         .await
         .unwrap();
     let hello = sample_client_hello();
-    ws.send(Message::Binary(hello.clone().into())).await.unwrap();
+    ws.send(Message::Binary(hello.clone())).await.unwrap();
 
     let reply = ws.next().await.expect("no reply").expect("WS error");
     match reply {
