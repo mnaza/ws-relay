@@ -244,10 +244,18 @@ async fn handle_connection(
         }
     };
 
-    // ── Step 1: read the CONNECT frame ──────────────────────────────────────
-    let first = match ws_rx.next().await {
-        Some(Ok(msg)) => msg,
-        _ => return,
+    // ── Step 1: read the CONNECT frame (bounded: a silent client must not
+    // hold a connection slot indefinitely). The same deadline also covers the
+    // opening-handshake inspection below. ─────────────────────────────────────
+    let handshake_deadline = tokio::time::Instant::now() + edition.connect_timeout();
+    let first = match tokio::time::timeout_at(handshake_deadline, ws_rx.next()).await {
+        Ok(Some(Ok(msg))) => msg,
+        Ok(_) => return,
+        Err(_) => {
+            tracing::info!(client_ip = %client_ip, "no CONNECT frame before deadline");
+            close(&mut ws_tx, timeout_reject("connect timeout")).await;
+            return;
+        }
     };
 
     let connect_line = match first {
@@ -315,7 +323,14 @@ async fn handle_connection(
     if edition.inspects_open() {
         let mut opening: Vec<u8> = Vec::new();
         loop {
-            match ws_rx.next().await {
+            let next = match tokio::time::timeout_at(handshake_deadline, ws_rx.next()).await {
+                Ok(n) => n,
+                Err(_) => {
+                    close(&mut ws_tx, timeout_reject("handshake timeout")).await;
+                    return;
+                }
+            };
+            match next {
                 Some(Ok(Message::Binary(data))) => {
                     bytes_up += data.len() as u64;
                     opening.extend_from_slice(&data);
@@ -378,13 +393,24 @@ async fn handle_connection(
     // cancellation-safe, so the branch the loop doesn't pick loses no data.
     let mut bytes_down: u64 = 0; // upstream TCP → WS client
     let mut buf = vec![0u8; 65536];
+    // Idle reaper: reset on data in either direction; firing closes the tunnel
+    // so an abandoned (or deliberately parked) connection frees its slots.
+    let idle = edition.idle_timeout();
+    let idle_timer = tokio::time::sleep(idle);
+    tokio::pin!(idle_timer);
     loop {
         tokio::select! {
+            () = &mut idle_timer => {
+                tracing::info!(client_ip = %client_ip, dest = %dest_str, "tunnel idle timeout");
+                close(&mut ws_tx, timeout_reject("idle timeout")).await;
+                break;
+            }
             // WS client → upstream TCP
             frame = ws_rx.next() => {
                 match frame {
                     Some(Ok(Message::Binary(data))) => {
                         bytes_up += data.len() as u64;
+                        idle_timer.as_mut().reset(tokio::time::Instant::now() + idle);
                         if tcp_tx.write_all(&data).await.is_err() {
                             break;
                         }
@@ -400,6 +426,7 @@ async fn handle_connection(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         bytes_down += n as u64;
+                        idle_timer.as_mut().reset(tokio::time::Instant::now() + idle);
                         if ws_tx.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
                             break;
                         }
@@ -435,6 +462,15 @@ where
             reason: rej.reason.into(),
         })))
         .await;
+}
+
+/// Close code for both the pre-CONNECT deadline and the tunnel idle timeout
+/// (mirrors HTTP 408 Request Timeout in the 4xxx application range).
+fn timeout_reject(reason: &str) -> Reject {
+    Reject {
+        close_code: 4408,
+        reason: reason.into(),
+    }
 }
 
 /// Extract the client IP from an `X-Forwarded-For` header value.

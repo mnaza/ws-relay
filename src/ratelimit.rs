@@ -6,11 +6,71 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Maximum number of IP entries held before a prune sweep.
 const MAP_CAP: usize = 4096;
+
+/// Per-IP cap on connections held open at the same time. A rate limiter alone
+/// lets a client accumulate slots across windows by never hanging up; this
+/// counts live connections and releases a slot when its guard drops.
+pub struct ConcurrencyLimiter {
+    max_per_ip: usize,
+    live: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+/// A held concurrency slot; dropping it frees the slot. The map only ever
+/// holds IPs with at least one live connection, so it is bounded by the
+/// global connection cap.
+pub struct ConcurrencySlot {
+    ip: IpAddr,
+    live: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl ConcurrencyLimiter {
+    pub fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip,
+            live: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Take a slot for `ip`, or `None` if it already holds `max_per_ip`.
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<ConcurrencySlot> {
+        let mut map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.entry(ip).or_insert(0);
+        if *n >= self.max_per_ip {
+            if *n == 0 {
+                map.remove(&ip);
+            }
+            return None;
+        }
+        *n += 1;
+        Some(ConcurrencySlot {
+            ip,
+            live: Arc::clone(&self.live),
+        })
+    }
+
+    /// Live connections currently held by `ip` (for tests/diagnostics).
+    pub fn live(&self, ip: IpAddr) -> usize {
+        let map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&ip).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for ConcurrencySlot {
+    fn drop(&mut self) {
+        let mut map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
 
 /// Fixed-window per-IP connection rate limiter.
 pub struct Limiter {

@@ -9,11 +9,21 @@
 //! `main.rs` wires `CommunityEdition` into it), so a hosted/Pro edition can
 //! be substituted without touching core relay logic.
 
-use crate::ratelimit::Limiter;
+use crate::ratelimit::{ConcurrencyLimiter, Limiter};
 use crate::{
     parse_connect, parse_connect_with_token, token_matches, RelayConfig, RATE_LIMIT_WINDOW,
 };
 use std::net::IpAddr;
+use std::time::Duration;
+
+/// How long a client may take, after the WebSocket handshake, to send its
+/// `CONNECT` frame and (when inspection is on) its opening bytes.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a tunnel may carry no data in either direction before the relay
+/// closes it. Must exceed the IMAP IDLE re-issue interval (RFC 2177: clients
+/// re-IDLE at most every 29 minutes), or quiet push sessions would be cut.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Verdict over the client bytes accumulated at connection open.
 pub enum OpenVerdict {
@@ -162,6 +172,17 @@ pub trait RelayEdition: Send + Sync {
     /// proxy — otherwise XFF is spoofable.
     fn trust_proxy(&self) -> bool;
 
+    /// Deadline for the client to send its `CONNECT` frame (and, when
+    /// inspecting, its opening bytes) after the WebSocket handshake.
+    fn connect_timeout(&self) -> Duration {
+        DEFAULT_CONNECT_TIMEOUT
+    }
+
+    /// Close a tunnel after this long with no data in either direction.
+    fn idle_timeout(&self) -> Duration {
+        DEFAULT_IDLE_TIMEOUT
+    }
+
     /// Reserve capacity for a new connection before the WebSocket handshake
     /// completes. Returning `Err` aborts the connection immediately (no WS
     /// close frame yet, since the handshake hasn't happened).
@@ -209,17 +230,40 @@ pub trait RelayEdition: Send + Sync {
 pub struct CommunityEdition {
     config: RelayConfig,
     limiter: Limiter,
+    concurrency: ConcurrencyLimiter,
     inspect: InspectConfig,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
 }
 
 impl CommunityEdition {
     pub fn new(config: RelayConfig) -> Self {
         let limiter = Limiter::new(config.max_conns_per_ip, RATE_LIMIT_WINDOW);
+        let concurrency = ConcurrencyLimiter::new(config.max_conns_per_ip as usize);
         Self {
             config,
             limiter,
+            concurrency,
             inspect: InspectConfig::default(),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
+    }
+
+    /// Override the pre-CONNECT/handshake deadline and the tunnel idle
+    /// timeout (defaults: `DEFAULT_CONNECT_TIMEOUT`, `DEFAULT_IDLE_TIMEOUT`).
+    pub fn with_timeouts(mut self, connect: Duration, idle: Duration) -> Self {
+        self.connect_timeout = connect;
+        self.idle_timeout = idle;
+        self
+    }
+
+    /// Override the per-IP concurrent-connection cap (default:
+    /// `max_conns_per_ip`, which the binary has always documented as the
+    /// concurrent limit).
+    pub fn with_max_concurrent_per_ip(mut self, max: usize) -> Self {
+        self.concurrency = ConcurrencyLimiter::new(max);
+        self
     }
 
     /// Opt into handshake inspection (OSS binary uses this; unset = off).
@@ -247,12 +291,27 @@ impl RelayEdition for CommunityEdition {
         self.config.trust_proxy
     }
 
-    /// The per-IP `Limiter` is a one-shot rate check; Community's admission
-    /// guard is a no-op (no concurrency-cap reservation here — the global
-    /// `max_total_conns` guard is core, not edition, logic).
+    fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// Two per-IP checks: a concurrency slot (held by the returned guard for
+    /// the connection's lifetime) and the one-shot rate limiter. The slot is
+    /// taken first so a refused connection never spends a rate token.
     async fn admit(&self, hs: &HandshakeCtx) -> Result<AdmitGuard, Reject> {
+        let Some(slot) = self.concurrency.try_acquire(hs.client_ip) else {
+            tracing::warn!(client_ip = %hs.client_ip, "per-IP concurrent connection limit reached");
+            return Err(Reject {
+                close_code: 4429,
+                reason: "too many concurrent connections".into(),
+            });
+        };
         if self.limiter.check(hs.client_ip) {
-            Ok(AdmitGuard(None))
+            Ok(AdmitGuard(Some(Box::new(slot))))
         } else {
             // Operator diagnostic — mirrors the core `max_total_conns` warn so
             // both admission limits log symmetrically (pre-seam this lived
@@ -313,9 +372,12 @@ impl RelayEdition for CommunityEdition {
                 port,
             })
         } else {
+            // Log the target server-side; never echo it to the client (that
+            // would let a caller enumerate the allowlist).
+            tracing::info!(%host, port, "destination not in allowlist");
             Err(Reject {
                 close_code: 4403,
-                reason: format!("{host}:{port} not in allowlist"),
+                reason: "destination not allowed".into(),
             })
         }
     }
