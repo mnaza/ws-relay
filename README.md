@@ -35,9 +35,12 @@ The token is sent in the CONNECT frame, **not** in an `Authorization` header.
 | `RELAY_ALLOW`         | *(empty = deny-all)*             | Comma-separated `host:port` allowlist; empty rejects every CONNECT |
 | `RELAY_ORIGINS`       | *(empty = any)*                  | Comma-separated allowed `Origin` headers     |
 | `RELAY_TOKEN`         | *(unset = no check)*             | Token required as the first field of `CONNECT` (in-band) |
-| `RELAY_MAX_CONNS_PER_IP` | `20`                          | Max connections per client IP per window     |
+| `RELAY_MAX_CONNS_PER_IP` | `20`                          | Per client IP: max connections open at once **and** max new connections per 60 s window |
+| `RELAY_CONNECT_TIMEOUT_SECS` | `10`                      | Time allowed after the WS handshake to send `CONNECT` (and the opening bytes when inspection is on); close code `4408` |
+| `RELAY_IDLE_TIMEOUT_SECS` | `1800`                       | Close a tunnel after this long with no data either way (`4408`). Keep above the 29-min IMAP IDLE re-issue interval |
 | `RELAY_MAX_CONNS`     | `500`                            | Max total concurrent connections             |
-| `RELAY_TRUST_PROXY`   | `false`                          | Key the rate limiter on the leftmost `X-Forwarded-For` entry from a trusted proxy. **Only enable when the relay is network-isolated behind that proxy** — otherwise XFF is spoofable. |
+| `RELAY_DRAIN_SECS`    | `8`                              | On SIGTERM/SIGINT: stop accepting, let live tunnels finish for up to this long, then exit |
+| `RELAY_TRUST_PROXY`   | `false`                          | Key the rate/concurrency limits on the **rightmost** `X-Forwarded-For` entry — the one a single trusted reverse proxy appends (Caddy, nginx `$proxy_add_x_forwarded_for`). **Only enable when the relay is network-isolated behind that proxy** — otherwise XFF is spoofable. |
 
 ## Library API
 

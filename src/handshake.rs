@@ -259,7 +259,7 @@ fn parse_u16_list(data: &[u8]) -> Option<Vec<u16>> {
     if list.len() % 2 != 0 {
         return None;
     }
-    Some(list.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+    Some(list.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect())
 }
 
 /// Parse the supported_versions extension data (`0x002b`): 1-byte list length
@@ -270,7 +270,7 @@ fn parse_supported_versions(data: &[u8]) -> Option<Vec<u16>> {
     if list.len() % 2 != 0 {
         return None;
     }
-    Some(list.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+    Some(list.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect())
 }
 
 /// Parse the server_name extension data, returning the first host_name.

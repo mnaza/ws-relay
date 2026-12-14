@@ -53,8 +53,9 @@ pub struct RelayConfig {
     pub max_conns_per_ip: u32,
     /// Maximum concurrent connections across all clients.
     pub max_total_conns: usize,
-    /// When true, trust the leftmost `X-Forwarded-For` entry set by a trusted
-    /// reverse proxy as the real client IP for rate limiting; falls back to the
+    /// When true, trust the rightmost `X-Forwarded-For` entry (the one the
+    /// single trusted reverse proxy appended) as the real client IP for rate
+    /// limiting; falls back to the
     /// TCP peer address if XFF is absent or malformed. Only enable when the
     /// relay is network-isolated behind that proxy — otherwise XFF is spoofable.
     /// When false, the rate limiter keys on the TCP peer address (correct for
@@ -86,19 +87,63 @@ impl Drop for ConnGuard {
 
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Accept loop: run until the listener is dropped.
+/// Accept loop that runs forever (no shutdown signal).
 pub async fn run(listener: TcpListener, edition: Arc<dyn RelayEdition>) {
+    run_until(listener, edition, std::future::pending(), Duration::ZERO).await
+}
+
+/// Accept loop with graceful shutdown. When `shutdown` resolves the listener
+/// is closed (no new connections), live tunnels get up to `drain` to finish
+/// on their own, and whatever is still open after that is aborted. Returns
+/// once nothing is left running.
+pub async fn run_until<F>(
+    listener: TcpListener,
+    edition: Arc<dyn RelayEdition>,
+    shutdown: F,
+    drain: Duration,
+) where
+    F: std::future::Future<Output = ()>,
+{
     let total_conns = Arc::new(AtomicUsize::new(0));
+    // Owning the connection tasks (rather than detaching them) is what lets
+    // shutdown wait for them and, past the deadline, abort them on drop.
+    let mut tasks = tokio::task::JoinSet::new();
+    tokio::pin!(shutdown);
 
     loop {
-        let (tcp_stream, _peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(_) => break,
-        };
-        let edition = edition.clone();
-        let total_conns = total_conns.clone();
-        tokio::spawn(handle_connection(tcp_stream, edition, total_conns));
+        tokio::select! {
+            () = &mut shutdown => break,
+            // Reap finished connections so the set doesn't grow unbounded.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((tcp_stream, _peer)) => {
+                    tasks.spawn(handle_connection(
+                        tcp_stream,
+                        edition.clone(),
+                        total_conns.clone(),
+                    ));
+                }
+                // accept() errors are usually transient (EMFILE/ENFILE under
+                // load, ECONNABORTED). Back off briefly instead of tearing the
+                // whole relay down.
+                Err(e) => {
+                    tracing::warn!(error = %e, "accept failed; retrying");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+        }
     }
+
+    drop(listener);
+    tracing::info!(live = tasks.len(), drain_secs = drain.as_secs(), "shutting down: draining tunnels");
+    let drained = tokio::time::timeout(drain, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(remaining = tasks.len(), "drain deadline reached; closing remaining tunnels");
+    }
+    // Dropping `tasks` aborts anything still running.
 }
 
 /// Best-effort `TCP_NODELAY`. IMAP/SMTP are interactive, small-command
@@ -199,7 +244,7 @@ async fn handle_connection(
                 let e: ErrorResponse = http::Response::builder()
                     .status(403)
                     .body(Some("origin not allowed".to_string()))
-                    .unwrap();
+                    .expect("static 403 response is always valid");
                 Err(e)
             }
         },
@@ -244,10 +289,18 @@ async fn handle_connection(
         }
     };
 
-    // ── Step 1: read the CONNECT frame ──────────────────────────────────────
-    let first = match ws_rx.next().await {
-        Some(Ok(msg)) => msg,
-        _ => return,
+    // ── Step 1: read the CONNECT frame (bounded: a silent client must not
+    // hold a connection slot indefinitely). The same deadline also covers the
+    // opening-handshake inspection below. ─────────────────────────────────────
+    let handshake_deadline = tokio::time::Instant::now() + edition.connect_timeout();
+    let first = match tokio::time::timeout_at(handshake_deadline, ws_rx.next()).await {
+        Ok(Some(Ok(msg))) => msg,
+        Ok(_) => return,
+        Err(_) => {
+            tracing::info!(client_ip = %client_ip, "no CONNECT frame before deadline");
+            close(&mut ws_tx, timeout_reject("connect timeout")).await;
+            return;
+        }
     };
 
     let connect_line = match first {
@@ -315,7 +368,14 @@ async fn handle_connection(
     if edition.inspects_open() {
         let mut opening: Vec<u8> = Vec::new();
         loop {
-            match ws_rx.next().await {
+            let next = match tokio::time::timeout_at(handshake_deadline, ws_rx.next()).await {
+                Ok(n) => n,
+                Err(_) => {
+                    close(&mut ws_tx, timeout_reject("handshake timeout")).await;
+                    return;
+                }
+            };
+            match next {
                 Some(Ok(Message::Binary(data))) => {
                     bytes_up += data.len() as u64;
                     opening.extend_from_slice(&data);
@@ -378,13 +438,24 @@ async fn handle_connection(
     // cancellation-safe, so the branch the loop doesn't pick loses no data.
     let mut bytes_down: u64 = 0; // upstream TCP → WS client
     let mut buf = vec![0u8; 65536];
+    // Idle reaper: reset on data in either direction; firing closes the tunnel
+    // so an abandoned (or deliberately parked) connection frees its slots.
+    let idle = edition.idle_timeout();
+    let idle_timer = tokio::time::sleep(idle);
+    tokio::pin!(idle_timer);
     loop {
         tokio::select! {
+            () = &mut idle_timer => {
+                tracing::info!(client_ip = %client_ip, dest = %dest_str, "tunnel idle timeout");
+                close(&mut ws_tx, timeout_reject("idle timeout")).await;
+                break;
+            }
             // WS client → upstream TCP
             frame = ws_rx.next() => {
                 match frame {
                     Some(Ok(Message::Binary(data))) => {
                         bytes_up += data.len() as u64;
+                        idle_timer.as_mut().reset(tokio::time::Instant::now() + idle);
                         if tcp_tx.write_all(&data).await.is_err() {
                             break;
                         }
@@ -400,6 +471,7 @@ async fn handle_connection(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         bytes_down += n as u64;
+                        idle_timer.as_mut().reset(tokio::time::Instant::now() + idle);
                         if ws_tx.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
                             break;
                         }
@@ -437,13 +509,24 @@ where
         .await;
 }
 
+/// Close code for both the pre-CONNECT deadline and the tunnel idle timeout
+/// (mirrors HTTP 408 Request Timeout in the 4xxx application range).
+fn timeout_reject(reason: &str) -> Reject {
+    Reject {
+        close_code: 4408,
+        reason: reason.into(),
+    }
+}
+
 /// Extract the client IP from an `X-Forwarded-For` header value.
 ///
-/// XFF is `client, proxy1, proxy2, ...`; the leftmost entry is the original
-/// client as recorded by the trusted proxy. Parse defensively: trim the
-/// leftmost entry and accept it only if it is a valid `IpAddr`.
+/// The relay trusts exactly one reverse proxy hop. That proxy appends the
+/// peer address it observed, so the RIGHTMOST entry is the real client; every
+/// entry to its left came from the client and is forgeable (using the leftmost
+/// let a client pick its own rate-limit key). Accept it only if it parses as
+/// an `IpAddr`.
 fn parse_xff_client(header: &str) -> Option<IpAddr> {
-    header.split(',').next()?.trim().parse().ok()
+    header.rsplit(',').next()?.trim().parse().ok()
 }
 
 /// Parse `CONNECT <host> <port>` (3-field, back-compat / no-token form).
@@ -483,6 +566,18 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 #[cfg(test)]
 mod net_tests {
     use super::*;
+
+    /// A trusted proxy APPENDS the peer it saw, so the rightmost entry is the
+    /// only one the client cannot forge; anything to its left is client input.
+    #[test]
+    fn xff_uses_rightmost_entry_appended_by_the_trusted_proxy() {
+        let real: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(parse_xff_client("1.2.3.4, 203.0.113.9"), Some(real));
+        assert_eq!(parse_xff_client("203.0.113.9"), Some(real));
+        assert_eq!(parse_xff_client(" 10.0.0.1 ,203.0.113.9 "), Some(real));
+        assert_eq!(parse_xff_client("203.0.113.9, not-an-ip"), None);
+        assert_eq!(parse_xff_client(""), None);
+    }
 
     /// The best-effort helper actually flips `TCP_NODELAY` on a live socket.
     #[tokio::test]
