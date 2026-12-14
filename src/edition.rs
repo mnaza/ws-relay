@@ -166,8 +166,8 @@ pub trait RelayEdition: Send + Sync {
     /// Empty means any origin is allowed (today's dev-friendly default).
     fn origins(&self) -> &[String];
 
-    /// When true, trust the leftmost `X-Forwarded-For` entry set by a trusted
-    /// reverse proxy as the real client IP; falls back to the TCP peer address
+    /// When true, trust the rightmost `X-Forwarded-For` entry (appended by the
+    /// single trusted reverse proxy) as the real client IP; falls back to the TCP peer address
     /// otherwise. Only enable when the relay is network-isolated behind that
     /// proxy — otherwise XFF is spoofable.
     fn trust_proxy(&self) -> bool;

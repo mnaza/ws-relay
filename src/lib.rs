@@ -53,8 +53,9 @@ pub struct RelayConfig {
     pub max_conns_per_ip: u32,
     /// Maximum concurrent connections across all clients.
     pub max_total_conns: usize,
-    /// When true, trust the leftmost `X-Forwarded-For` entry set by a trusted
-    /// reverse proxy as the real client IP for rate limiting; falls back to the
+    /// When true, trust the rightmost `X-Forwarded-For` entry (the one the
+    /// single trusted reverse proxy appended) as the real client IP for rate
+    /// limiting; falls back to the
     /// TCP peer address if XFF is absent or malformed. Only enable when the
     /// relay is network-isolated behind that proxy — otherwise XFF is spoofable.
     /// When false, the rate limiter keys on the TCP peer address (correct for
@@ -475,11 +476,13 @@ fn timeout_reject(reason: &str) -> Reject {
 
 /// Extract the client IP from an `X-Forwarded-For` header value.
 ///
-/// XFF is `client, proxy1, proxy2, ...`; the leftmost entry is the original
-/// client as recorded by the trusted proxy. Parse defensively: trim the
-/// leftmost entry and accept it only if it is a valid `IpAddr`.
+/// The relay trusts exactly one reverse proxy hop. That proxy appends the
+/// peer address it observed, so the RIGHTMOST entry is the real client; every
+/// entry to its left came from the client and is forgeable (using the leftmost
+/// let a client pick its own rate-limit key). Accept it only if it parses as
+/// an `IpAddr`.
 fn parse_xff_client(header: &str) -> Option<IpAddr> {
-    header.split(',').next()?.trim().parse().ok()
+    header.rsplit(',').next()?.trim().parse().ok()
 }
 
 /// Parse `CONNECT <host> <port>` (3-field, back-compat / no-token form).
@@ -519,6 +522,18 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 #[cfg(test)]
 mod net_tests {
     use super::*;
+
+    /// A trusted proxy APPENDS the peer it saw, so the rightmost entry is the
+    /// only one the client cannot forge; anything to its left is client input.
+    #[test]
+    fn xff_uses_rightmost_entry_appended_by_the_trusted_proxy() {
+        let real: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(parse_xff_client("1.2.3.4, 203.0.113.9"), Some(real));
+        assert_eq!(parse_xff_client("203.0.113.9"), Some(real));
+        assert_eq!(parse_xff_client(" 10.0.0.1 ,203.0.113.9 "), Some(real));
+        assert_eq!(parse_xff_client("203.0.113.9, not-an-ip"), None);
+        assert_eq!(parse_xff_client(""), None);
+    }
 
     /// The best-effort helper actually flips `TCP_NODELAY` on a live socket.
     #[tokio::test]

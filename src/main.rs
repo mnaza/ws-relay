@@ -10,13 +10,20 @@
 //!                             CONNECT-frame field: `CONNECT <token> <host>
 //!                             <port>` (constant-time checked; NOT an HTTP
 //!                             header). Default: unset = no token check.
-//!   RELAY_MAX_CONNS_PER_IP  — max concurrent connections per client IP
+//!   RELAY_MAX_CONNS_PER_IP  — per client IP: max connections held open at
+//!                             once AND max new connections per 60 s window
 //!                             (default: 20)
+//!   RELAY_CONNECT_TIMEOUT_SECS — seconds a client has, after the WebSocket
+//!                             handshake, to send CONNECT (+ opening bytes when
+//!                             inspecting) (default: 10)
+//!   RELAY_IDLE_TIMEOUT_SECS — close a tunnel after this many seconds with no
+//!                             data either way (default: 1800; keep it above
+//!                             the 29-minute IMAP IDLE re-issue interval)
 //!   RELAY_MAX_CONNS         — max total concurrent connections
 //!                             (default: 500)
-//!   RELAY_TRUST_PROXY       — trust the leftmost X-Forwarded-For entry from a
-//!                             trusted reverse proxy as the client IP for rate
-//!                             limiting (default: false). Only enable when the
+//!   RELAY_TRUST_PROXY       — trust the rightmost X-Forwarded-For entry (the
+//!                             one a single trusted reverse proxy appends) as
+//!                             the client IP for rate limiting (default: false). Only enable when the
 //!                             relay is network-isolated behind that proxy.
 //!   RELAY_REQUIRE_TLS       — require the first tunneled bytes to be a TLS
 //!                             ClientHello (default: false = off, no
@@ -78,6 +85,17 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(20);
+
+    let secs = |name: &str, default: u64| -> std::time::Duration {
+        let v = std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(default);
+        std::time::Duration::from_secs(v)
+    };
+    let connect_timeout = secs("RELAY_CONNECT_TIMEOUT_SECS", 10);
+    let idle_timeout = secs("RELAY_IDLE_TIMEOUT_SECS", 30 * 60);
 
     let max_total_conns: usize = std::env::var("RELAY_MAX_CONNS")
         .ok()
@@ -149,9 +167,24 @@ async fn main() {
         );
     }
 
+    if config.token.is_none() {
+        eprintln!(
+            "ws-relay WARNING: RELAY_TOKEN is unset — any client that passes the Origin \
+             check may use the relay. Set RELAY_TOKEN in production."
+        );
+    }
+    eprintln!(
+        "ws-relay: connect_timeout={}s idle_timeout={}s",
+        connect_timeout.as_secs(),
+        idle_timeout.as_secs()
+    );
+
     let ja4_pins = inspect.client_ja4.len();
-    let edition: Arc<dyn RelayEdition> =
-        Arc::new(CommunityEdition::new((*config).clone()).with_inspection(inspect));
+    let edition: Arc<dyn RelayEdition> = Arc::new(
+        CommunityEdition::new((*config).clone())
+            .with_inspection(inspect)
+            .with_timeouts(connect_timeout, idle_timeout),
+    );
     eprintln!("ws-relay edition: {}", edition.edition_name());
     eprintln!(
         "ws-relay: require_tls={require_tls} require_sni_match={require_sni_match} \
