@@ -29,6 +29,7 @@ pub struct ConcurrencySlot {
 }
 
 impl ConcurrencyLimiter {
+    /// Allow at most `max_per_ip` simultaneously open connections per IP.
     pub fn new(max_per_ip: usize) -> Self {
         Self {
             max_per_ip,
@@ -41,6 +42,8 @@ impl ConcurrencyLimiter {
         let mut map = self.live.lock().unwrap_or_else(|e| e.into_inner());
         let n = map.entry(ip).or_insert(0);
         if *n >= self.max_per_ip {
+            // Only reachable with max_per_ip == 0 (deny-all): don't leave the
+            // zero entry just inserted by `or_insert`.
             if *n == 0 {
                 map.remove(&ip);
             }

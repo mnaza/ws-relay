@@ -244,7 +244,7 @@ async fn handle_connection(
                 let e: ErrorResponse = http::Response::builder()
                     .status(403)
                     .body(Some("origin not allowed".to_string()))
-                    .unwrap();
+                    .expect("static 403 response is always valid");
                 Err(e)
             }
         },
