@@ -39,6 +39,7 @@ The token is sent in the CONNECT frame, **not** in an `Authorization` header.
 | `RELAY_CONNECT_TIMEOUT_SECS` | `10`                      | Time allowed after the WS handshake to send `CONNECT` (and the opening bytes when inspection is on); close code `4408` |
 | `RELAY_IDLE_TIMEOUT_SECS` | `1800`                       | Close a tunnel after this long with no data either way (`4408`). Keep above the 29-min IMAP IDLE re-issue interval |
 | `RELAY_MAX_CONNS`     | `500`                            | Max total concurrent connections             |
+| `RELAY_DRAIN_SECS`    | `8`                              | On SIGTERM/SIGINT: stop accepting, let live tunnels finish for up to this long, then exit |
 | `RELAY_TRUST_PROXY`   | `false`                          | Key the rate/concurrency limits on the **rightmost** `X-Forwarded-For` entry — the one a single trusted reverse proxy appends (Caddy, nginx `$proxy_add_x_forwarded_for`). **Only enable when the relay is network-isolated behind that proxy** — otherwise XFF is spoofable. |
 
 ## Library API

@@ -25,6 +25,9 @@
 //!                             one a single trusted reverse proxy appends) as
 //!                             the client IP for rate limiting (default: false). Only enable when the
 //!                             relay is network-isolated behind that proxy.
+//!   RELAY_DRAIN_SECS        — on SIGTERM/SIGINT, stop accepting and give live
+//!                             tunnels this long to finish (default: 8, inside
+//!                             Docker's default 10 s stop grace period)
 //!   RELAY_REQUIRE_TLS       — require the first tunneled bytes to be a TLS
 //!                             ClientHello (default: false = off, no
 //!                             inspection).
@@ -96,6 +99,7 @@ async fn main() {
     };
     let connect_timeout = secs("RELAY_CONNECT_TIMEOUT_SECS", 10);
     let idle_timeout = secs("RELAY_IDLE_TIMEOUT_SECS", 30 * 60);
+    let drain = secs("RELAY_DRAIN_SECS", 8);
 
     let max_total_conns: usize = std::env::var("RELAY_MAX_CONNS")
         .ok()
@@ -194,5 +198,24 @@ async fn main() {
         "ws-relay: a hosted/Pro edition (multi-tenant auth, quotas, usage billing) exists — \
          see the README's Editions section."
     );
-    ws_relay::run(listener, edition).await;
+    ws_relay::run_until(listener, edition, shutdown_signal(), drain).await;
+    eprintln!("ws-relay: stopped");
+}
+
+/// Resolves on SIGTERM (`docker stop`) or SIGINT (Ctrl-C).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    eprintln!("ws-relay: shutdown signal received, draining");
 }

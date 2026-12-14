@@ -167,3 +167,61 @@ async fn disallowed_destination_reason_does_not_echo_target() {
     assert!(!reason.contains("internal.example"), "reason leaks target: {reason}");
     assert!(!reason.contains("6379"), "reason leaks port: {reason}");
 }
+
+#[tokio::test]
+async fn shutdown_stops_accepting_and_drains_live_tunnels() {
+    let echo = spawn_echo().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let edition: Arc<dyn RelayEdition> = Arc::new(CommunityEdition::new(config(allow_local(echo))));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(ws_relay::run_until(
+        listener,
+        edition,
+        async {
+            let _ = stop_rx.await;
+        },
+        Duration::from_secs(5),
+    ));
+    let url = format!("ws://{addr}");
+    let (mut ws, _) = connect_async(&url).await.unwrap();
+    ws.send(Message::Text(format!("CONNECT 127.0.0.1 {echo}"))).await.unwrap();
+    echo_once(&mut ws, b"before").await;
+
+    stop_tx.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // No new connections once shutdown has begun...
+    assert!(connect_async(&url).await.is_err(), "still accepting after shutdown");
+    // ...but the live tunnel keeps working while draining...
+    echo_once(&mut ws, b"during drain").await;
+    assert!(!server.is_finished(), "returned before live tunnel ended");
+    // ...and run_until returns once it ends.
+    ws.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("run_until did not return after drain")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_gives_up_on_stuck_tunnels_after_drain_deadline() {
+    let echo = spawn_echo().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let edition: Arc<dyn RelayEdition> = Arc::new(CommunityEdition::new(config(allow_local(echo))));
+    let server = tokio::spawn(ws_relay::run_until(
+        listener,
+        edition,
+        tokio::time::sleep(Duration::from_millis(300)),
+        Duration::from_millis(300),
+    ));
+    let (mut ws, _) = connect_async(&format!("ws://{addr}")).await.unwrap();
+    ws.send(Message::Text(format!("CONNECT 127.0.0.1 {echo}"))).await.unwrap();
+    echo_once(&mut ws, b"held").await;
+    // The tunnel is never closed; run_until must still return after the drain deadline.
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("run_until ignored its drain deadline")
+        .unwrap();
+}

@@ -87,19 +87,63 @@ impl Drop for ConnGuard {
 
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Accept loop: run until the listener is dropped.
+/// Accept loop that runs forever (no shutdown signal).
 pub async fn run(listener: TcpListener, edition: Arc<dyn RelayEdition>) {
+    run_until(listener, edition, std::future::pending(), Duration::ZERO).await
+}
+
+/// Accept loop with graceful shutdown. When `shutdown` resolves the listener
+/// is closed (no new connections), live tunnels get up to `drain` to finish
+/// on their own, and whatever is still open after that is aborted. Returns
+/// once nothing is left running.
+pub async fn run_until<F>(
+    listener: TcpListener,
+    edition: Arc<dyn RelayEdition>,
+    shutdown: F,
+    drain: Duration,
+) where
+    F: std::future::Future<Output = ()>,
+{
     let total_conns = Arc::new(AtomicUsize::new(0));
+    // Owning the connection tasks (rather than detaching them) is what lets
+    // shutdown wait for them and, past the deadline, abort them on drop.
+    let mut tasks = tokio::task::JoinSet::new();
+    tokio::pin!(shutdown);
 
     loop {
-        let (tcp_stream, _peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(_) => break,
-        };
-        let edition = edition.clone();
-        let total_conns = total_conns.clone();
-        tokio::spawn(handle_connection(tcp_stream, edition, total_conns));
+        tokio::select! {
+            () = &mut shutdown => break,
+            // Reap finished connections so the set doesn't grow unbounded.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((tcp_stream, _peer)) => {
+                    tasks.spawn(handle_connection(
+                        tcp_stream,
+                        edition.clone(),
+                        total_conns.clone(),
+                    ));
+                }
+                // accept() errors are usually transient (EMFILE/ENFILE under
+                // load, ECONNABORTED). Back off briefly instead of tearing the
+                // whole relay down.
+                Err(e) => {
+                    tracing::warn!(error = %e, "accept failed; retrying");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+        }
     }
+
+    drop(listener);
+    tracing::info!(live = tasks.len(), drain_secs = drain.as_secs(), "shutting down: draining tunnels");
+    let drained = tokio::time::timeout(drain, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(remaining = tasks.len(), "drain deadline reached; closing remaining tunnels");
+    }
+    // Dropping `tasks` aborts anything still running.
 }
 
 /// Best-effort `TCP_NODELAY`. IMAP/SMTP are interactive, small-command
